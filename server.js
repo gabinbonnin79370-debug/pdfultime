@@ -3,15 +3,25 @@ const sqlite3 = require('sqlite3').verbose();
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const { PDFDocument } = require('pdf-lib');
+const pdfParse = require('pdf-parse');
+const { Document, Packer, Paragraph, TextRun } = require('docx');
+const XLSX = require('xlsx');
 
 const app = express();
-const upload = multer({ dest: 'uploads/' });
+
+// Création automatique du dossier uploads si inexistant
+const uploadDir = path.join(__dirname, 'uploads');
+if (!fs.existsSync(uploadDir)) {
+  fs.mkdirSync(uploadDir, { recursive: true });
+}
+const upload = multer({ dest: uploadDir });
 
 // Configuration de la base de données SQLite
 const dbFile = path.join(__dirname, 'database.sqlite');
 const db = new sqlite3.Database(dbFile, (err) => {
   if (err) {
-    console.error('Erreur d\'ouverture de la base de données', err.message);
+    console.error("Erreur d'ouverture de la base de données", err.message);
   } else {
     console.log('Connecté à la base de données SQLite.');
   }
@@ -38,6 +48,26 @@ app.use(express.urlencoded({ extended: true }));
 // Fichiers statiques
 app.use(express.static(path.join(__dirname, 'public')));
 
+// Récupère la première IP client (utile derrière le reverse proxy de Render)
+function getClientIp(req) {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (forwarded) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.socket.remoteAddress;
+}
+
+// Supprime les fichiers temporaires après traitement
+function cleanupFiles(files) {
+  if (!files) return;
+  const list = Array.isArray(files) ? files : [files];
+  for (const f of list) {
+    if (f && f.path && fs.existsSync(f.path)) {
+      fs.unlink(f.path, () => {});
+    }
+  }
+}
+
 // -----------------------------------------------------------------
 // ROUTES DES PAGES HTML (Incluant la route /en pour l'anglais)
 // -----------------------------------------------------------------
@@ -53,35 +83,47 @@ app.get('/success', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'success.html'));
 });
 
-
 // -----------------------------------------------------------------
 // ROUTES API & GESTION DES ESSAIS
 // -----------------------------------------------------------------
 
-// Fonction middleware pour incrémenter les essais par IP (limite fixée à 3)
-function useTrial(req, res, next) {
-  const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+// Vérifie s'il reste des essais gratuits (limite fixée à 3 par IP)
+function checkTrial(req, res, next) {
+  const ip = getClientIp(req);
 
   db.get(`SELECT count FROM trials WHERE ip = ?`, [ip], (err, row) => {
-    let trialsUsed = row ? row.count : 0;
-    
-    if (trialsUsed >= 3) {
-      return res.status(403).send("Essais gratuits épuisés.");
+    if (err) {
+      console.error('Erreur lecture essais', err);
+      return res.status(500).json({ error: 'Erreur base de données.' });
     }
 
-    db.run(`INSERT INTO trials (ip, count) VALUES (?, 1) ON CONFLICT(ip) DO UPDATE SET count = count + 1`, [ip], (err) => {
-      if (err) console.error("Erreur mise à jour essais", err);
-      next();
-    });
+    const trialsUsed = row ? row.count : 0;
+    if (trialsUsed >= 3) {
+      return res.status(403).json({ error: 'Essais gratuits épuisés.' });
+    }
+
+    next();
   });
 }
 
+// Décompte 1 essai uniquement quand le traitement a réussi
+function consumeTrial(req) {
+  const ip = getClientIp(req);
+  db.run(
+    `INSERT INTO trials (ip, count) VALUES (?, 1) ON CONFLICT(ip) DO UPDATE SET count = count + 1`,
+    [ip],
+    (err) => {
+      if (err) console.error('Erreur mise à jour essais', err);
+    }
+  );
+}
+
 app.get('/api/status', (req, res) => {
-  const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+  const ip = getClientIp(req);
 
   db.get(`SELECT count FROM trials WHERE ip = ?`, [ip], (err, row) => {
-    let trialsUsed = row ? row.count : 0;
-    let remainingTrials = Math.max(0, 3 - trialsUsed);
+    const trialsUsed = row ? row.count : 0;
+    const remainingTrials = Math.max(0, 3 - trialsUsed);
 
     res.json({
       isPaid: false,
@@ -94,35 +136,204 @@ app.get('/api/reviews', (req, res) => {
   db.all(`SELECT name, rating, comment FROM reviews ORDER BY id DESC LIMIT 3`, [], (err, rows) => {
     if (err) {
       console.error(err);
-      return res.status(500).json({ error: "Erreur serveur lors de la récupération des avis." });
+      return res.status(500).json({ error: 'Erreur serveur lors de la récupération des avis.' });
     }
     res.json(rows);
   });
 });
 
-// Routes outils protégées par le décompte d'essais
-app.post('/api/merge', useTrial, upload.array('pdfs'), (req, res) => {
-  res.send("Fichiers fusionnés avec succès !");
+// -----------------------------------------------------------------
+// ROUTES OUTILS PROTÉGÉES PAR LE DÉCOMPTE D'ESSAIS
+// -----------------------------------------------------------------
+
+// Fusionner plusieurs PDF
+app.post('/api/merge', checkTrial, upload.array('pdfs'), async (req, res) => {
+  try {
+    if (!req.files || req.files.length < 2) {
+      return res.status(400).json({ error: 'Sélectionne au moins 2 fichiers PDF.' });
+    }
+
+    const mergedPdf = await PDFDocument.create();
+
+    for (const file of req.files) {
+      const pdfBytes = fs.readFileSync(file.path);
+      const pdf = await PDFDocument.load(pdfBytes);
+      const copiedPages = await mergedPdf.copyPages(pdf, pdf.getPageIndices());
+      copiedPages.forEach((page) => mergedPdf.addPage(page));
+    }
+
+    const mergedBytes = await mergedPdf.save();
+    consumeTrial(req);
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', 'attachment; filename="pdfultime-fusion.pdf"');
+    res.send(Buffer.from(mergedBytes));
+  } catch (err) {
+    console.error('Erreur /api/merge:', err);
+    res.status(500).json({ error: 'Impossible de fusionner ces fichiers PDF.' });
+  } finally {
+    cleanupFiles(req.files);
+  }
 });
 
-app.post('/api/compress', useTrial, upload.single('pdf'), (req, res) => {
-  const compressionMode = req.body.mode || 'standard';
-  res.send(`Fichier compressé avec succès en mode ${compressionMode} !`);
+// Compresser un PDF
+app.post('/api/compress', checkTrial, upload.single('pdf'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'Aucun fichier PDF reçu.' });
+    }
+
+    const compressionMode = req.body.mode || 'standard';
+    const pdfBytes = fs.readFileSync(req.file.path);
+    const pdfDoc = await PDFDocument.load(pdfBytes);
+
+    // Nettoyage des métadonnées et réécriture optimisée
+    pdfDoc.setTitle('');
+    pdfDoc.setAuthor('');
+    pdfDoc.setSubject('');
+    pdfDoc.setKeywords([]);
+    pdfDoc.setProducer('');
+    pdfDoc.setCreator('');
+
+    const outBytes = await pdfDoc.save({ useObjectStreams: true });
+    consumeTrial(req);
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="pdfultime-${compressionMode}.pdf"`);
+    res.send(Buffer.from(outBytes));
+  } catch (err) {
+    console.error('Erreur /api/compress:', err);
+    res.status(500).json({ error: 'Impossible de compresser ce fichier PDF.' });
+  } finally {
+    cleanupFiles(req.file);
+  }
 });
 
-app.post('/api/extract-pages', useTrial, upload.single('pdf'), (req, res) => {
-  const pagesToKeep = req.body.pages || "toutes";
-  res.send(`Pages (${pagesToKeep}) extraites avec succès !`);
+// Extraire des pages d'un PDF (ex: "1, 3, 5" ou "1-4")
+app.post('/api/extract-pages', checkTrial, upload.single('pdf'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'Aucun fichier PDF reçu.' });
+    }
+
+    const pdfBytes = fs.readFileSync(req.file.path);
+    const srcDoc = await PDFDocument.load(pdfBytes);
+    const totalPages = srcDoc.getPageCount();
+    const pagesToKeep = (req.body.pages || '').trim();
+    const indices = new Set();
+
+    if (!pagesToKeep) {
+      for (let i = 0; i < totalPages; i++) indices.add(i);
+    } else {
+      pagesToKeep.split(',').forEach((part) => {
+        const range = part.trim().split('-');
+        if (range.length === 2) {
+          const start = parseInt(range[0], 10);
+          const end = parseInt(range[1], 10);
+          if (!isNaN(start) && !isNaN(end)) {
+            for (let p = Math.min(start, end); p <= Math.max(start, end); p++) {
+              if (p >= 1 && p <= totalPages) indices.add(p - 1);
+            }
+          }
+        } else {
+          const p = parseInt(range[0], 10);
+          if (!isNaN(p) && p >= 1 && p <= totalPages) indices.add(p - 1);
+        }
+      });
+    }
+
+    if (indices.size === 0) {
+      return res.status(400).json({ error: `Pages invalides (document de ${totalPages} pages).` });
+    }
+
+    const newDoc = await PDFDocument.create();
+    const sortedIndices = Array.from(indices).sort((a, b) => a - b);
+    const copiedPages = await newDoc.copyPages(srcDoc, sortedIndices);
+    copiedPages.forEach((page) => newDoc.addPage(page));
+
+    const outBytes = await newDoc.save();
+    consumeTrial(req);
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', 'attachment; filename="pdfultime-pages-extraites.pdf"');
+    res.send(Buffer.from(outBytes));
+  } catch (err) {
+    console.error('Erreur /api/extract-pages:', err);
+    res.status(500).json({ error: "Impossible d'extraire ces pages." });
+  } finally {
+    cleanupFiles(req.file);
+  }
 });
 
-app.post('/api/convert', useTrial, upload.single('pdf'), (req, res) => {
-  res.send("PDF converti en Word avec succès !");
+// Convertir PDF en Word (.docx)
+app.post('/api/convert', checkTrial, upload.single('pdf'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'Aucun fichier PDF reçu.' });
+    }
+
+    const pdfBytes = fs.readFileSync(req.file.path);
+    const parsed = await pdfParse(pdfBytes);
+    const lines = (parsed.text || '').split('\n').filter((line) => line.trim().length > 0);
+
+    const doc = new Document({
+      sections: [
+        {
+          properties: {},
+          children:
+            lines.length > 0
+              ? lines.map((line) => new Paragraph({ children: [new TextRun(line)] }))
+              : [new Paragraph({ children: [new TextRun('Aucun texte détecté dans ce PDF.')] })]
+        }
+      ]
+    });
+
+    const docxBuffer = await Packer.toBuffer(doc);
+    consumeTrial(req);
+
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    res.setHeader('Content-Disposition', 'attachment; filename="pdfultime-converti.docx"');
+    res.send(docxBuffer);
+  } catch (err) {
+    console.error('Erreur /api/convert:', err);
+    res.status(500).json({ error: 'Erreur lors de la conversion en Word.' });
+  } finally {
+    cleanupFiles(req.file);
+  }
 });
 
-app.post('/api/convert-excel', useTrial, upload.single('pdf'), (req, res) => {
-  res.send("PDF converti en Excel avec succès !");
-});
+// Convertir PDF en Excel (.xlsx)
+app.post('/api/convert-excel', checkTrial, upload.single('pdf'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'Aucun fichier PDF reçu.' });
+    }
 
+    const pdfBytes = fs.readFileSync(req.file.path);
+    const parsed = await pdfParse(pdfBytes);
+    const rows = (parsed.text || '')
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+      .map((line) => line.split(/\s{2,}|\t/));
+
+    const worksheet = XLSX.utils.aoa_to_sheet(rows.length > 0 ? rows : [['Aucune donnée détectée']]);
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'PDF');
+
+    const xlsxBuffer = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+    consumeTrial(req);
+
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="pdfultime-converti.xlsx"');
+    res.send(xlsxBuffer);
+  } catch (err) {
+    console.error('Erreur /api/convert-excel:', err);
+    res.status(500).json({ error: 'Erreur lors de la conversion en Excel.' });
+  } finally {
+    cleanupFiles(req.file);
+  }
+});
 
 // -----------------------------------------------------------------
 // LANCEMENT DU SERVEUR
