@@ -4,9 +4,9 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const { PDFDocument } = require('pdf-lib');
-const pdfParse = require('pdf-parse');
+const pdfParseModule = require('pdf-parse');
 const { Document, Packer, Paragraph, TextRun } = require('docx');
-const XLSX = require('xlsx');
+const ExcelJS = require('exceljs');
 
 const app = express();
 
@@ -68,6 +68,21 @@ function cleanupFiles(files) {
   }
 }
 
+// Extraction texte compatible pdf-parse v1 et v2
+async function extractTextFromPdf(pdfBytes) {
+  if (typeof pdfParseModule === 'function') {
+    const res = await pdfParseModule(pdfBytes);
+    return res.text || '';
+  }
+  if (pdfParseModule && typeof pdfParseModule.PDFParse === 'function') {
+    const parser = new pdfParseModule.PDFParse({ data: pdfBytes });
+    const res = await parser.getText();
+    if (typeof parser.destroy === 'function') await parser.destroy();
+    return res.text || '';
+  }
+  return '';
+}
+
 // -----------------------------------------------------------------
 // ROUTES DES PAGES HTML (Incluant la route /en pour l'anglais)
 // -----------------------------------------------------------------
@@ -87,7 +102,6 @@ app.get('/success', (req, res) => {
 // ROUTES API & GESTION DES ESSAIS
 // -----------------------------------------------------------------
 
-// Vérifie s'il reste des essais gratuits (limite fixée à 3 par IP)
 function checkTrial(req, res, next) {
   const ip = getClientIp(req);
 
@@ -106,7 +120,6 @@ function checkTrial(req, res, next) {
   });
 }
 
-// Décompte 1 essai uniquement quand le traitement a réussi
 function consumeTrial(req) {
   const ip = getClientIp(req);
   db.run(
@@ -146,7 +159,7 @@ app.get('/api/reviews', (req, res) => {
 // ROUTES OUTILS PROTÉGÉES PAR LE DÉCOMPTE D'ESSAIS
 // -----------------------------------------------------------------
 
-// Fusionner plusieurs PDF
+// 1. Fusionner plusieurs PDF
 app.post('/api/merge', checkTrial, upload.array('pdfs'), async (req, res) => {
   try {
     if (!req.files || req.files.length < 2) {
@@ -176,7 +189,7 @@ app.post('/api/merge', checkTrial, upload.array('pdfs'), async (req, res) => {
   }
 });
 
-// Compresser un PDF
+// 2. Compresser un PDF
 app.post('/api/compress', checkTrial, upload.single('pdf'), async (req, res) => {
   try {
     if (!req.file) {
@@ -187,7 +200,6 @@ app.post('/api/compress', checkTrial, upload.single('pdf'), async (req, res) => 
     const pdfBytes = fs.readFileSync(req.file.path);
     const pdfDoc = await PDFDocument.load(pdfBytes);
 
-    // Nettoyage des métadonnées et réécriture optimisée
     pdfDoc.setTitle('');
     pdfDoc.setAuthor('');
     pdfDoc.setSubject('');
@@ -209,7 +221,7 @@ app.post('/api/compress', checkTrial, upload.single('pdf'), async (req, res) => 
   }
 });
 
-// Extraire des pages d'un PDF (ex: "1, 3, 5" ou "1-4")
+// 3. Extraire des pages d'un PDF (ex: "1, 3, 5" ou "1-4")
 app.post('/api/extract-pages', checkTrial, upload.single('pdf'), async (req, res) => {
   try {
     if (!req.file) {
@@ -265,7 +277,7 @@ app.post('/api/extract-pages', checkTrial, upload.single('pdf'), async (req, res
   }
 });
 
-// Convertir PDF en Word (.docx)
+// 4. Convertir PDF en Word (.docx)
 app.post('/api/convert', checkTrial, upload.single('pdf'), async (req, res) => {
   try {
     if (!req.file) {
@@ -273,8 +285,8 @@ app.post('/api/convert', checkTrial, upload.single('pdf'), async (req, res) => {
     }
 
     const pdfBytes = fs.readFileSync(req.file.path);
-    const parsed = await pdfParse(pdfBytes);
-    const lines = (parsed.text || '').split('\n').filter((line) => line.trim().length > 0);
+    const extractedText = await extractTextFromPdf(pdfBytes);
+    const lines = extractedText.split('\n').filter((line) => line.trim().length > 0);
 
     const doc = new Document({
       sections: [
@@ -302,7 +314,7 @@ app.post('/api/convert', checkTrial, upload.single('pdf'), async (req, res) => {
   }
 });
 
-// Convertir PDF en Excel (.xlsx)
+// 5. Convertir PDF en Excel (.xlsx) avec ExcelJS
 app.post('/api/convert-excel', checkTrial, upload.single('pdf'), async (req, res) => {
   try {
     if (!req.file) {
@@ -310,23 +322,28 @@ app.post('/api/convert-excel', checkTrial, upload.single('pdf'), async (req, res
     }
 
     const pdfBytes = fs.readFileSync(req.file.path);
-    const parsed = await pdfParse(pdfBytes);
-    const rows = (parsed.text || '')
+    const extractedText = await extractTextFromPdf(pdfBytes);
+    const rows = extractedText
       .split('\n')
       .map((line) => line.trim())
       .filter((line) => line.length > 0)
       .map((line) => line.split(/\s{2,}|\t/));
 
-    const worksheet = XLSX.utils.aoa_to_sheet(rows.length > 0 ? rows : [['Aucune donnée détectée']]);
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, 'PDF');
+    const workbook = new ExcelJS.Workbook();
+    const worksheet = workbook.addWorksheet('PDF');
 
-    const xlsxBuffer = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+    if (rows.length > 0) {
+      rows.forEach((row) => worksheet.addRow(row));
+    } else {
+      worksheet.addRow(['Aucune donnée détectée']);
+    }
+
+    const xlsxBuffer = await workbook.xlsx.writeBuffer();
     consumeTrial(req);
 
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', 'attachment; filename="pdfultime-converti.xlsx"');
-    res.send(xlsxBuffer);
+    res.send(Buffer.from(xlsxBuffer));
   } catch (err) {
     console.error('Erreur /api/convert-excel:', err);
     res.status(500).json({ error: 'Erreur lors de la conversion en Excel.' });
