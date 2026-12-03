@@ -2,7 +2,6 @@ const express = require('express');
 const sqlite3 = require('sqlite3').verbose();
 const multer = require('multer');
 const path = require('path');
-const fs = require('fs');
 const { PDFDocument } = require('pdf-lib');
 const pdfParseModule = require('pdf-parse');
 const { Document, Packer, Paragraph, TextRun } = require('docx');
@@ -10,12 +9,11 @@ const ExcelJS = require('exceljs');
 
 const app = express();
 
-// Création automatique du dossier uploads si inexistant
-const uploadDir = path.join(__dirname, 'uploads');
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
-}
-const upload = multer({ dest: uploadDir });
+// Stockage en mémoire RAM (plus rapide et évite tout bug de dossier/permission sur Render)
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 50 * 1024 * 1024 } // 50 Mo max
+});
 
 // Configuration de la base de données SQLite
 const dbFile = path.join(__dirname, 'database.sqlite');
@@ -48,34 +46,23 @@ app.use(express.urlencoded({ extended: true }));
 // Fichiers statiques
 app.use(express.static(path.join(__dirname, 'public')));
 
-// Récupère la première IP client (utile derrière le reverse proxy de Render)
+// Récupère la première IP client derrière le proxy Render
 function getClientIp(req) {
   const forwarded = req.headers['x-forwarded-for'];
   if (forwarded) {
     return forwarded.split(',')[0].trim();
   }
-  return req.socket.remoteAddress;
-}
-
-// Supprime les fichiers temporaires après traitement
-function cleanupFiles(files) {
-  if (!files) return;
-  const list = Array.isArray(files) ? files : [files];
-  for (const f of list) {
-    if (f && f.path && fs.existsSync(f.path)) {
-      fs.unlink(f.path, () => {});
-    }
-  }
+  return req.socket.remoteAddress || 'unknown';
 }
 
 // Extraction texte compatible pdf-parse v1 et v2
-async function extractTextFromPdf(pdfBytes) {
+async function extractTextFromPdf(pdfBuffer) {
   if (typeof pdfParseModule === 'function') {
-    const res = await pdfParseModule(pdfBytes);
+    const res = await pdfParseModule(pdfBuffer);
     return res.text || '';
   }
   if (pdfParseModule && typeof pdfParseModule.PDFParse === 'function') {
-    const parser = new pdfParseModule.PDFParse({ data: pdfBytes });
+    const parser = new pdfParseModule.PDFParse({ data: pdfBuffer });
     const res = await parser.getText();
     if (typeof parser.destroy === 'function') await parser.destroy();
     return res.text || '';
@@ -84,7 +71,7 @@ async function extractTextFromPdf(pdfBytes) {
 }
 
 // -----------------------------------------------------------------
-// ROUTES DES PAGES HTML (Incluant la route /en pour l'anglais)
+// ROUTES DES PAGES HTML
 // -----------------------------------------------------------------
 app.get(['/', '/etudiant', '/comptable', '/immobilier', '/en'], (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
@@ -101,7 +88,6 @@ app.get('/success', (req, res) => {
 // -----------------------------------------------------------------
 // ROUTES API & GESTION DES ESSAIS
 // -----------------------------------------------------------------
-
 function checkTrial(req, res, next) {
   const ip = getClientIp(req);
 
@@ -156,21 +142,18 @@ app.get('/api/reviews', (req, res) => {
 });
 
 // -----------------------------------------------------------------
-// ROUTES OUTILS PROTÉGÉES PAR LE DÉCOMPTE D'ESSAIS
+// 1. FUSIONNER DES PDF (/api/merge)
 // -----------------------------------------------------------------
-
-// 1. Fusionner plusieurs PDF
 app.post('/api/merge', checkTrial, upload.array('pdfs'), async (req, res) => {
   try {
     if (!req.files || req.files.length < 2) {
-      return res.status(400).json({ error: 'Sélectionne au moins 2 fichiers PDF.' });
+      return res.status(400).json({ error: 'Sélectionnez au moins 2 fichiers PDF.' });
     }
 
     const mergedPdf = await PDFDocument.create();
 
     for (const file of req.files) {
-      const pdfBytes = fs.readFileSync(file.path);
-      const pdf = await PDFDocument.load(pdfBytes);
+      const pdf = await PDFDocument.load(file.buffer);
       const copiedPages = await mergedPdf.copyPages(pdf, pdf.getPageIndices());
       copiedPages.forEach((page) => mergedPdf.addPage(page));
     }
@@ -184,12 +167,12 @@ app.post('/api/merge', checkTrial, upload.array('pdfs'), async (req, res) => {
   } catch (err) {
     console.error('Erreur /api/merge:', err);
     res.status(500).json({ error: 'Impossible de fusionner ces fichiers PDF.' });
-  } finally {
-    cleanupFiles(req.files);
   }
 });
 
-// 2. Compresser un PDF
+// -----------------------------------------------------------------
+// 2. COMPRESSER UN PDF (/api/compress)
+// -----------------------------------------------------------------
 app.post('/api/compress', checkTrial, upload.single('pdf'), async (req, res) => {
   try {
     if (!req.file) {
@@ -197,8 +180,7 @@ app.post('/api/compress', checkTrial, upload.single('pdf'), async (req, res) => 
     }
 
     const compressionMode = req.body.mode || 'standard';
-    const pdfBytes = fs.readFileSync(req.file.path);
-    const pdfDoc = await PDFDocument.load(pdfBytes);
+    const pdfDoc = await PDFDocument.load(req.file.buffer);
 
     pdfDoc.setTitle('');
     pdfDoc.setAuthor('');
@@ -216,20 +198,19 @@ app.post('/api/compress', checkTrial, upload.single('pdf'), async (req, res) => 
   } catch (err) {
     console.error('Erreur /api/compress:', err);
     res.status(500).json({ error: 'Impossible de compresser ce fichier PDF.' });
-  } finally {
-    cleanupFiles(req.file);
   }
 });
 
-// 3. Extraire des pages d'un PDF (ex: "1, 3, 5" ou "1-4")
+// -----------------------------------------------------------------
+// 3. EXTRAIRE DES PAGES (/api/extract-pages)
+// -----------------------------------------------------------------
 app.post('/api/extract-pages', checkTrial, upload.single('pdf'), async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'Aucun fichier PDF reçu.' });
     }
 
-    const pdfBytes = fs.readFileSync(req.file.path);
-    const srcDoc = await PDFDocument.load(pdfBytes);
+    const srcDoc = await PDFDocument.load(req.file.buffer);
     const totalPages = srcDoc.getPageCount();
     const pagesToKeep = (req.body.pages || '').trim();
     const indices = new Set();
@@ -272,20 +253,19 @@ app.post('/api/extract-pages', checkTrial, upload.single('pdf'), async (req, res
   } catch (err) {
     console.error('Erreur /api/extract-pages:', err);
     res.status(500).json({ error: "Impossible d'extraire ces pages." });
-  } finally {
-    cleanupFiles(req.file);
   }
 });
 
-// 4. Convertir PDF en Word (.docx)
+// -----------------------------------------------------------------
+// 4. CONVERTIR PDF EN WORD (.docx) (/api/convert)
+// -----------------------------------------------------------------
 app.post('/api/convert', checkTrial, upload.single('pdf'), async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'Aucun fichier PDF reçu.' });
     }
 
-    const pdfBytes = fs.readFileSync(req.file.path);
-    const extractedText = await extractTextFromPdf(pdfBytes);
+    const extractedText = await extractTextFromPdf(req.file.buffer);
     const lines = extractedText.split('\n').filter((line) => line.trim().length > 0);
 
     const doc = new Document({
@@ -309,20 +289,19 @@ app.post('/api/convert', checkTrial, upload.single('pdf'), async (req, res) => {
   } catch (err) {
     console.error('Erreur /api/convert:', err);
     res.status(500).json({ error: 'Erreur lors de la conversion en Word.' });
-  } finally {
-    cleanupFiles(req.file);
   }
 });
 
-// 5. Convertir PDF en Excel (.xlsx) avec ExcelJS
+// -----------------------------------------------------------------
+// 5. CONVERTIR PDF EN EXCEL (.xlsx) (/api/convert-excel)
+// -----------------------------------------------------------------
 app.post('/api/convert-excel', checkTrial, upload.single('pdf'), async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'Aucun fichier PDF reçu.' });
     }
 
-    const pdfBytes = fs.readFileSync(req.file.path);
-    const extractedText = await extractTextFromPdf(pdfBytes);
+    const extractedText = await extractTextFromPdf(req.file.buffer);
     const rows = extractedText
       .split('\n')
       .map((line) => line.trim())
@@ -347,8 +326,6 @@ app.post('/api/convert-excel', checkTrial, upload.single('pdf'), async (req, res
   } catch (err) {
     console.error('Erreur /api/convert-excel:', err);
     res.status(500).json({ error: 'Erreur lors de la conversion en Excel.' });
-  } finally {
-    cleanupFiles(req.file);
   }
 });
 
