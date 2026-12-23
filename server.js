@@ -8,8 +8,9 @@ const { Document, Packer, Paragraph, TextRun } = require('docx');
 const ExcelJS = require('exceljs');
 
 const app = express();
+app.set('trust proxy', 1);
 
-// Stockage en mémoire RAM (plus rapide et évite tout bug de dossier/permission sur Render)
+// Stockage en mémoire RAM
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 50 * 1024 * 1024 } // 50 Mo max
@@ -25,7 +26,7 @@ const db = new sqlite3.Database(dbFile, (err) => {
   }
 });
 
-// Création des tables nécessaires (si elles n'existent pas)
+// Création des tables nécessaires
 db.serialize(() => {
   db.run(`CREATE TABLE IF NOT EXISTS trials (
     ip TEXT PRIMARY KEY,
@@ -46,13 +47,13 @@ app.use(express.urlencoded({ extended: true }));
 // Fichiers statiques
 app.use(express.static(path.join(__dirname, 'public')));
 
-// Récupère la première IP client derrière le proxy Render
+// Récupère l'IP client réelle derrière proxy / Nginx
 function getClientIp(req) {
   const forwarded = req.headers['x-forwarded-for'];
   if (forwarded) {
-    return forwarded.split(',')[0].trim();
+    return String(forwarded).split(',')[0].trim();
   }
-  return req.socket.remoteAddress || 'unknown';
+  return req.ip || req.socket?.remoteAddress || 'unknown';
 }
 
 // Extraction texte compatible pdf-parse v1 et v2
@@ -121,6 +122,11 @@ app.get('/api/status', (req, res) => {
   const ip = getClientIp(req);
 
   db.get(`SELECT count FROM trials WHERE ip = ?`, [ip], (err, row) => {
+    if (err) {
+      console.error('Erreur /api/status:', err);
+      return res.json({ isPaid: false, trials: 0 });
+    }
+
     const trialsUsed = row ? row.count : 0;
     const remainingTrials = Math.max(0, 3 - trialsUsed);
 
