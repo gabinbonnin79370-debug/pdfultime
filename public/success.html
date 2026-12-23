@@ -95,9 +95,54 @@
   <div class="card">
     <div class="icon">🎉</div>
     <h1>Paiement validé avec succès !</h1>
-    <p>Merci pour votre confiance. Votre accès illimité à PDFULTIME est désormais actif sur votre navigateur. Vous pouvez fermer cette page ou retourner aux outils.</p>
+    <p id="status-msg">Merci pour votre confiance. Votre accès illimité à PDFULTIME est désormais actif sur votre navigateur. Vous pouvez fermer cette page ou retourner aux outils.</p>
     <a href="/" class="btn">Retourner aux outils PDF</a>
   </div>
+
+
+<script>
+(async () => {
+  const params = new URLSearchParams(window.location.search);
+  const sessionId = params.get('session_id');
+  const statusEl = document.getElementById('status-msg') || document.querySelector('p');
+  const btn = document.querySelector('.btn');
+
+  if (!sessionId) {
+    if (statusEl) statusEl.textContent = 'Session introuvable. Si tu viens de payer, vérifie ton statut ou contacte le support.';
+    return;
+  }
+
+  try {
+    if (statusEl) statusEl.textContent = 'Activation de ton accès en cours...';
+    const claimRes = await fetch('/api/claim-session?session_id=' + encodeURIComponent(sessionId), {
+      credentials: 'include'
+    });
+    const claimData = await claimRes.json().catch(() => ({}));
+
+    if (!claimRes.ok || !claimData.ok) {
+      if (statusEl) statusEl.textContent = 'Paiement en cours de confirmation. Actualise la page dans quelques secondes.';
+      return;
+    }
+
+    const stRes = await fetch('/api/status', { credentials: 'include' });
+    const st = await stRes.json().catch(() => ({}));
+
+    if (st.isPaid) {
+      const exp = st.expiresAt ? new Date(st.expiresAt).toLocaleString('fr-FR') : '';
+      if (statusEl) {
+        statusEl.textContent = 'Accès ' + (st.passType || '') + ' actif' + (exp ? " jusqu'au " + exp : '') + '. Redirection...';
+      }
+      if (btn) btn.href = '/';
+      setTimeout(() => window.location.replace('/'), 1200);
+    } else if (statusEl) {
+      statusEl.textContent = "Session vérifiée, mais le statut n'est pas encore actif. Recharge la page.";
+    }
+  } catch (err) {
+    console.error('Erreur claim-session:', err);
+    if (statusEl) statusEl.textContent = "Erreur réseau lors de l'activation. Réessaie dans un instant.";
+  }
+})();
+</script>
 
 </body>
 </html>
